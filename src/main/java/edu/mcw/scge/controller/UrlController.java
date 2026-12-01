@@ -53,6 +53,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -89,6 +90,13 @@ public class UrlController {
     private static final List<String> SKIPPED_PLATFORM_PAGES = List.of("/data/search", "/data/report/clinicalTrials",
             "/data/feedback", "/data/definitions");
     private static final int MAX_PLATFORM_PAGES = 2000;
+    // Two documents sharing at least this fraction of their text (word 5-grams, Jaccard) are the
+    // same document in different files, e.g. another version of an FDA guidance; only the first is
+    // embedded. Measured: same documents 0.83-1.0, different documents with shared boilerplate
+    // (IND templates, M4E and its revision) at most 0.77.
+    private static final double SAME_TEXT_SIMILARITY = 0.8;
+    // Documents with fewer word 5-grams than this are not compared (no real text)
+    private static final int MIN_SHINGLES_TO_COMPARE = 50;
 
     private final VectorStore openaiVectorStore;
     private final DocumentPreprocessor preprocessor;
@@ -656,6 +664,55 @@ public class UrlController {
         return found;
     }
 
+    /**
+     * Word 5-grams of a document's chunks (labels removed), for comparing documents.
+     */
+    private static Set<Long> textShingles(List<String> chunks) {
+        StringBuilder all = new StringBuilder();
+        for (String chunk : chunks) {
+            all.append(chunk.replaceFirst("^\\[[^\\n]*\\]\\s*", "")).append(' ');
+        }
+        String[] words = all.toString().toLowerCase().replaceAll("[^a-z0-9]+", " ").trim().split(" ");
+        Set<Long> shingles = new HashSet<>();
+        for (int i = 0; i + 5 <= words.length; i++) {
+            long h = 1125899906842597L;
+            for (int j = i; j < i + 5; j++) {
+                for (int c = 0; c < words[j].length(); c++) {
+                    h = 31 * h + words[j].charAt(c);
+                }
+                h = 31 * h + ' ';
+            }
+            shingles.add(h);
+        }
+        return shingles;
+    }
+
+    /**
+     * The name of an earlier document with the same text, or null.
+     */
+    private static String sameText(Set<Long> text, Map<String, Set<Long>> earlier) {
+        if (text.size() < MIN_SHINGLES_TO_COMPARE) {
+            return null;
+        }
+        for (Map.Entry<String, Set<Long>> other : earlier.entrySet()) {
+            Set<Long> otherText = other.getValue();
+            int smaller = Math.min(text.size(), otherText.size());
+            int larger = Math.max(text.size(), otherText.size());
+            // Jaccard can not reach the threshold when the sizes differ too much
+            if (otherText.size() < MIN_SHINGLES_TO_COMPARE || smaller < SAME_TEXT_SIMILARITY * larger) {
+                continue;
+            }
+            Set<Long> small = text.size() <= otherText.size() ? text : otherText;
+            Set<Long> big = small == text ? otherText : text;
+            long shared = small.stream().filter(big::contains).count();
+            double similarity = shared / (double) (text.size() + otherText.size() - shared);
+            if (similarity >= SAME_TEXT_SIMILARITY) {
+                return other.getKey() + " (" + Math.round(similarity * 100) + "% same text)";
+            }
+        }
+        return null;
+    }
+
     private String fetchText(String url) throws IOException, InterruptedException {
         HttpResponse<String> response = http.send(
                 HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(1)).GET().build(),
@@ -793,10 +850,14 @@ public class UrlController {
         if (!documentsListUrl.isEmpty()) {
             complete &= addDiscovered("documents folder", this::discoverFolderDocuments, documents, list);
         }
+        // Documents linked from the platform come first, so when the same document is also in
+        // /assistant/docs the platform's (official) link is the one embedded and cited
+        documents.sort(Comparator.comparingInt(d -> d.url().startsWith(documentsBaseUrl + "/") ? 1 : 0));
         LOG.info("Loading {} documents", documents.size());
 
         Set<String> listed = new HashSet<>();
         Map<String, String> firstNameByFileHash = new HashMap<>();
+        Map<String, Set<Long>> textByName = new LinkedHashMap<>();
         List<String> added = new ArrayList<>();
         List<String> updated = new ArrayList<>();
         List<String> unchanged = new ArrayList<>();
@@ -829,16 +890,36 @@ public class UrlController {
                     duplicates.add(document.name() + " = " + firstName);
                     continue;
                 }
-                listed.add(fileName);
 
                 String hash = documentHash(response.body());
-                if (isStoredWithHash(fileName, hash)) {
-                    unchanged.add(document.name());
+                boolean stored = isStoredWithHash(fileName, hash);
+                List<Document> chunks = null;
+                List<String> texts;
+                if (stored) {
+                    texts = repository.findByFileName(fileName).stream()
+                            .map(DocumentEmbeddingOpenAI::getChunk).collect(Collectors.toList());
+                } else {
+                    chunks = buildDocumentChunks(new ByteArrayResource(response.body()), fileName);
+                    if (chunks == null) {
+                        listed.add(fileName);
+                        failed.add(document.name());
+                        continue;
+                    }
+                    texts = chunks.stream().map(Document::getContent).collect(Collectors.toList());
+                }
+
+                // The same document in a different file (another version or copy) is embedded once;
+                // a stored copy of it is removed with the unlisted sources
+                Set<Long> text = textShingles(texts);
+                String sameAs = sameText(text, textByName);
+                if (sameAs != null) {
+                    duplicates.add(document.name() + " ~ " + sameAs);
                     continue;
                 }
-                List<Document> chunks = buildDocumentChunks(new ByteArrayResource(response.body()), fileName);
-                if (chunks == null) {
-                    failed.add(document.name());
+                textByName.put(document.name(), text);
+                listed.add(fileName);
+                if (stored) {
+                    unchanged.add(document.name());
                     continue;
                 }
                 switch (replaceSource(fileName, chunks, hash)) {
@@ -855,7 +936,7 @@ public class UrlController {
 
         LOG.info("Documents complete. Documents: {}, Added: {}, Updated: {}, Unchanged: {}, Duplicates skipped: {}, Failed: {}",
                 documents.size(), added.size(), updated.size(), unchanged.size(), duplicates.size(), failed.size());
-        LOG.info("Duplicate documents (embedded under the first name): {}", duplicates);
+        LOG.info("Duplicate documents (= same file, ~ same text; embedded under the first name): {}", duplicates);
         LOG.info("Failed documents: {}", failed);
         return complete ? listed : null;
     }
