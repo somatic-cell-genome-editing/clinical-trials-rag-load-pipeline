@@ -7,8 +7,9 @@
 # it; exclude a page with "! URL". WordPress pages (scge.mcw.edu outside /platform) are not
 # embedded.
 # {platform} is read from this server's SCGE Platform (stage.scge.mcw.edu on stage,
-# dev.scge.mcw.edu on dev) and linked on pipeline.public-base-url (production links on stage,
-# whose data is copied to production). Only public pages - nothing behind the login.
+# dev.scge.mcw.edu on dev); nothing uses production. Stage's database is copied to production,
+# and the chat app shows SCGE links on the server it runs on. Only public pages - nothing behind
+# the login.
 # Pages that disappear are removed from the embeddings on the next run.
 # Override the whole list with pipeline.pages-file=/path/to/file in application.properties.
 

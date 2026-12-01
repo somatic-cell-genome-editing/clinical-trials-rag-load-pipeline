@@ -107,7 +107,7 @@ public class UrlController {
     private final String pagesFile;
     private final String documentsFile;
     private final String documentsBaseUrl;
-    // Host written into stored source links; stage data is copied to production, so stage links to production
+    // Host written into stored source links (this server; the chat app shows them on its own server)
     private final String publicBaseUrl;
     private final String documentsDir;
     // Chat app's /document-list, listing the files in /assistant/docs
@@ -225,20 +225,27 @@ public class UrlController {
     }
 
     /**
-     * Sites each SCGE server reads from and links to. Dev is only for development; the pipeline
-     * runs on stage, whose data is copied to production, so stage reads stage and stores
-     * production links. Any other machine must set all three pipeline.*-base-url settings.
+     * Sites each SCGE server reads from and links to: dev reads and links dev, stage reads and
+     * links stage. Nothing uses production; stage's database is copied to production, and the
+     * chat app shows SCGE links on the server it runs on. Any other machine must set the
+     * pipeline.*-base-url settings.
      */
     private record ServerSites(String name, String platform, String documents, String publicSite) {
         static ServerSites forThisServer() {
+            boolean production = false;
             try {
-                if (SCGEContext.isProduction()) {
-                    return new ServerSites("production", "https://scge.mcw.edu",
-                            "https://scge.mcw.edu/assistant/docs", "https://scge.mcw.edu");
-                }
+                production = SCGEContext.isProduction();
+            } catch (Exception e) {
+                LOG.warn("Could not determine which SCGE server this is", e);
+            }
+            if (production) {
+                throw new IllegalStateException("The pipeline does not run on production: it runs on stage,"
+                        + " whose rag database is copied to production");
+            }
+            try {
                 if (SCGEContext.isTest()) {
                     return new ServerSites("stage", "https://stage.scge.mcw.edu",
-                            "https://stage.scge.mcw.edu/assistant/docs", "https://scge.mcw.edu");
+                            "https://stage.scge.mcw.edu/assistant/docs", "https://stage.scge.mcw.edu");
                 }
                 if (SCGEContext.isDev()) {
                     return new ServerSites("dev", "https://dev.scge.mcw.edu",
@@ -752,7 +759,7 @@ public class UrlController {
             int bar = trimmed.indexOf('|');
             String entry = (bar >= 0 ? trimmed.substring(0, bar) : trimmed).trim();
             String url = entry.replace("{platform}", platformBaseUrl + "/platform").replace("{docs}", documentsBaseUrl);
-            // Link stored with the source (what the chatbot shows), e.g. production links on stage
+            // Link stored with the source (what the chatbot cites)
             String link = entry.replace("{platform}", publicBaseUrl + "/platform")
                     .replace("{docs}", publicBaseUrl + "/assistant/docs");
             if (exclude) {
@@ -770,7 +777,7 @@ public class UrlController {
     }
 
     /**
-     * Link stored for a URL read from this server: production links on stage.
+     * Link stored for a URL read from this server (pipeline.public-base-url, this server by default).
      */
     private String publicLink(String url) {
         if (url.startsWith(platformBaseUrl + "/platform")) {

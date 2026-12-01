@@ -5,7 +5,7 @@
 # so new documents need no change here. Exclude a document with "! URL".
 # {docs} is this server's /assistant/docs folder (stage.scge.mcw.edu on stage, dev.scge.mcw.edu
 # on dev) and {platform} this server's SCGE Platform. Stored links use
-# pipeline.public-base-url (production links on stage, whose data is copied to production).
+# this server too; nothing uses production (the chat app shows SCGE links on its own server).
 # Byte-identical files are embedded once, under the first name. Unchanged files are not read
 # again. Scanned PDFs are read with OCR when Tesseract is installed, otherwise skipped.
 # Documents that disappear are removed from the embeddings on the next run.
