@@ -17,6 +17,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
+import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
+import org.springframework.ai.tokenizer.TokenCountEstimator;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -72,6 +74,15 @@ public class UrlController {
     // Host written into stored source links; stage data is copied to production, so stage links to production
     private final String publicBaseUrl;
     private final String documentsDir;
+    // Dry run: read everything and report what would change, without calling OpenAI or changing the database
+    private boolean dryRun;
+    private final double embeddingPricePerMillionTokens;
+    private final TokenCountEstimator tokenCounter = new JTokkitTokenCountEstimator();
+    private int sourcesEmbedded;
+    private int chunksEmbedded;
+    private long tokensEmbedded;
+    private int sourcesRemoved;
+    private int chunksRemoved;
 
     public UrlController(@Qualifier("openaiVectorStore") VectorStore openaiVectorStore,
                          DocumentPreprocessor preprocessor,
@@ -83,7 +94,9 @@ public class UrlController {
                          @Value("${pipeline.documents-file:}") String documentsFile,
                          @Value("${pipeline.documents-base-url:}") String documentsBaseUrl,
                          @Value("${pipeline.public-base-url:}") String publicBaseUrl,
-                         @Value("${pipeline.documents-dir:}") String documentsDir){
+                         @Value("${pipeline.documents-dir:}") String documentsDir,
+                         @Value("${pipeline.dry-run:false}") boolean dryRun,
+                         @Value("${pipeline.embedding-price-per-million-tokens:0.13}") double embeddingPricePerMillionTokens){
         this.openaiVectorStore = openaiVectorStore;
         this.preprocessor = preprocessor;
         this.repository = repository;
@@ -99,6 +112,51 @@ public class UrlController {
         this.pagesFile = pagesFile;
         this.documentsFile = documentsFile;
         this.documentsDir = documentsDir;
+        this.dryRun = dryRun;
+        this.embeddingPricePerMillionTokens = embeddingPricePerMillionTokens;
+    }
+
+    public void setDryRun(boolean dryRun) {
+        this.dryRun = dryRun;
+    }
+
+    public boolean isDryRun() {
+        return dryRun;
+    }
+
+    /**
+     * Totals for the whole run: what was (or, in a dry run, would be) embedded and removed,
+     * with the estimated OpenAI embedding cost.
+     */
+    public void logTotals() {
+        String verb = dryRun ? "Would embed" : "Embedded";
+        LOG.info("{} {} sources: {} chunks, about {} tokens, estimated cost ${} ({} at ${} per million tokens)",
+                verb, sourcesEmbedded, chunksEmbedded, tokensEmbedded,
+                String.format("%.2f", tokensEmbedded / 1_000_000.0 * embeddingPricePerMillionTokens),
+                embeddingModelName, embeddingPricePerMillionTokens);
+        LOG.info("{} {} sources ({} chunks)", dryRun ? "Would remove" : "Removed", sourcesRemoved, chunksRemoved);
+        if (dryRun) {
+            LOG.info("DRY RUN - nothing was sent to OpenAI and the database was not changed");
+        }
+    }
+
+    private void countEmbedded(int chunks, long tokens) {
+        sourcesEmbedded++;
+        chunksEmbedded += chunks;
+        tokensEmbedded += tokens;
+    }
+
+    /**
+     * Delete a source that is no longer wanted (kept in a dry run).
+     */
+    private void removeSource(String fileName, List<DocumentEmbeddingOpenAI> rows) {
+        sourcesRemoved++;
+        chunksRemoved += rows.size();
+        if (dryRun) {
+            LOG.info("Would remove {} ({} chunks)", fileName, rows.size());
+        } else {
+            repository.deleteAll(rows);
+        }
     }
 
     /**
@@ -403,7 +461,7 @@ public class UrlController {
             if (fileName != null && fileName.contains(":http")
                     && !listedPages.contains(fileName) && !listedDocuments.contains(fileName)
                     && isLoadedByPipeline(fileName)) {
-                repository.deleteAll(repository.findByFileName(fileName));
+                removeSource(fileName, repository.findByFileName(fileName));
                 removed.add(fileName);
             }
         }
@@ -481,7 +539,7 @@ public class UrlController {
                     && !fileName.startsWith(TrialSummaryBuilder.FILE_NAME_PREFIX)
                     && !fileName.startsWith(TrialSummaryBuilder.OLD_FILE_NAME_PREFIX)
                     && !present.contains(fileName) && isLoadedByPipeline(fileName)) {
-                repository.deleteAll(repository.findByFileName(fileName));
+                removeSource(fileName, repository.findByFileName(fileName));
                 removed.add(fileName);
             }
         }
@@ -603,7 +661,7 @@ public class UrlController {
     /**
      * Store the chunks for one source. Nothing is embedded if the stored chunks have the same
      * content hash. New rows are saved before the old ones are deleted, so a failure keeps the
-     * previous version instead of leaving the source missing.
+     * previous version instead of leaving the source missing. A dry run only counts and logs.
      */
     private LoadResult replaceSource(String fileName, List<Document> chunks) {
         List<DocumentEmbeddingOpenAI> existing = repository.findByFileName(fileName);
@@ -612,6 +670,15 @@ public class UrlController {
         if (!existing.isEmpty() && existing.stream().allMatch(e -> hash.equals(e.getContentHash()))) {
             LOG.info("Unchanged, not re-embedded: {}", fileName);
             return LoadResult.UNCHANGED;
+        }
+
+        LoadResult result = existing.isEmpty() ? LoadResult.ADDED : LoadResult.UPDATED;
+        long tokens = chunks.stream().mapToLong(chunk -> tokenCounter.estimate(chunk.getContent())).sum();
+        if (dryRun) {
+            countEmbedded(chunks.size(), tokens);
+            LOG.info("Would {} {} ({} chunks, about {} tokens)", result == LoadResult.ADDED ? "add" : "update",
+                    fileName, chunks.size(), tokens);
+            return result;
         }
 
         Set<Long> oldIds = existing.stream().map(DocumentEmbeddingOpenAI::getId).collect(Collectors.toSet());
@@ -636,8 +703,9 @@ public class UrlController {
         }
 
         repository.deleteAll(existing);
+        countEmbedded(hashedChunks.size(), tokens);
         LOG.info("{} {} ({} chunks)", existing.isEmpty() ? "Added" : "Updated", fileName, hashedChunks.size());
-        return existing.isEmpty() ? LoadResult.ADDED : LoadResult.UPDATED;
+        return result;
     }
 
     /**
@@ -674,9 +742,9 @@ public class UrlController {
             String nctId = fileName.substring(TRIAL_FILE_PREFIX.length()).trim();
             if (!trialIds.contains(nctId)) {
                 List<DocumentEmbeddingOpenAI> rows = repository.findByFileName(fileName);
-                repository.deleteAll(rows);
+                removeSource(fileName, rows);
                 removed.add(nctId);
-                LOG.info("Removed trial no longer Active: {} ({} chunks)", nctId, rows.size());
+                LOG.info("Trial no longer Active: {} ({} chunks)", nctId, rows.size());
             }
         }
         return removed;
@@ -706,7 +774,7 @@ public class UrlController {
                         && (fileName.startsWith(TrialSummaryBuilder.FILE_NAME_PREFIX)
                             || fileName.startsWith(TrialSummaryBuilder.OLD_FILE_NAME_PREFIX));
                 if (isSummary && !summaries.containsKey(fileName)) {
-                    repository.deleteAll(repository.findByFileName(fileName));
+                    removeSource(fileName, repository.findByFileName(fileName));
                     removed++;
                 }
             }
