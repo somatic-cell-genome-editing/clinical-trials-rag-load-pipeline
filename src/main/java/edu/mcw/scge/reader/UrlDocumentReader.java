@@ -40,6 +40,17 @@ public class UrlDocumentReader implements DocumentReader {
             // Remove junk elements
             jsoupDoc.select("script, style, iframe, noscript, nav, footer, .navbar, #messageVue, .chat-popup").remove();
 
+            // Read-only checkboxes and radio buttons show answers (e.g. "Required: Yes / No / Maybe");
+            // keep only the labels of the checked ones so the text says which answer applies
+            for (Element input : jsoupDoc.select("input[type=checkbox], input[type=radio]")) {
+                if (!input.hasAttr("checked")) {
+                    if (!input.id().isEmpty()) {
+                        jsoupDoc.select("label[for=" + input.id() + "]").remove();
+                    }
+                    input.remove();
+                }
+            }
+
             // Detect page type and extract accordingly
             String content = extractContent(jsoupDoc);
 

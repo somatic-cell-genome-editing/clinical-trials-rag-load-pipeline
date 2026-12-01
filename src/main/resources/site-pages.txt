@@ -10,10 +10,15 @@
 # Pages removed from the site map or this list are removed from the embeddings on the next run.
 # Override the whole list with pipeline.pages-file=/path/to/file in application.properties.
 
-# SCGE Platform
+# SCGE Platform. The public part of the platform is also crawled from these pages: CTD section
+# pages, IND templates and forms are found automatically (trial pages are loaded from the
+# database, and the glossary from the definitions table).
 {platform}/home | SCGE Platform Home
 {platform}/data/ind/templates | SCGE IND Application Toolkit and Templates
+{platform}/data/ind/forms | IND Overview and FDA Forms
+{platform}/data/ind/resources | IND Resources by CTD Module
 {platform}/public/documents/regulatory | SCGE Regulatory Documents
+{platform}/privacy | SCGE Platform Privacy Policy
 
 # Patients, caregivers and clinicians
 https://scge.mcw.edu/patient-caregiver-guide/ | Patient and Caregiver Guide

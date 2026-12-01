@@ -3,6 +3,8 @@ package edu.mcw.scge.controller;
 import edu.mcw.scge.datamodel.Alias;
 import edu.mcw.scge.datamodel.ClinicalTrialAdditionalInfo;
 import edu.mcw.scge.datamodel.ClinicalTrialRecord;
+import edu.mcw.scge.datamodel.Definition;
+import edu.mcw.scge.dao.implementation.DefinitionDAO;
 import edu.mcw.scge.reader.UrlDocumentReader;
 import edu.mcw.scge.service.TrialSummaryBuilder;
 import edu.mcw.scge.service.TrialTextBuilder;
@@ -61,6 +63,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -79,6 +82,16 @@ public class UrlController {
     private static final String DOCUMENT_PROCESSING_VERSION = "1";
     // Suffix WordPress adds to page titles
     private static final String SITE_TITLE_SUFFIX = "Somatic Cell Gene Editing";
+    // Glossary built from the platform's definitions table, shown in the Trial Browser's Glossary
+    public static final String GLOSSARY_NAME = "SCGE Platform Glossary";
+    // SCGE Platform paths that need no login (scge-platform-web SecurityConfiguration)
+    private static final List<String> PUBLIC_PLATFORM_PAGES = List.of("/home", "/privacy", "/data/", "/public/documents/");
+    private static final List<String> PUBLIC_PLATFORM_DOCUMENTS = List.of("/public/download/", "/forms_public/");
+    // Public platform pages not crawled: trial search and trial reports (trials are loaded from
+    // the database), the feedback form, and the definitions JSON (loaded as the glossary)
+    private static final List<String> SKIPPED_PLATFORM_PAGES = List.of("/data/search", "/data/report/clinicalTrials",
+            "/data/feedback", "/data/definitions");
+    private static final int MAX_PLATFORM_PAGES = 2000;
 
     private final VectorStore openaiVectorStore;
     private final DocumentPreprocessor preprocessor;
@@ -98,6 +111,8 @@ public class UrlController {
     private final String documentsListUrl;
     // Scanned PDFs are read with OCR when Tesseract is installed
     private final boolean ocrAvailable;
+    // Public pages and documents found by crawling the SCGE Platform (read once per run)
+    private PlatformContent platformContent;
     private final HttpClient http = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(30))
@@ -349,8 +364,9 @@ public class UrlController {
         }
         List<Source> pages = new ArrayList<>(list.sources());
         boolean complete = true;
+        complete = addDiscovered("SCGE Platform", () -> crawlPlatform().pages(), pages, list);
         if (!sitemapUrl.isEmpty()) {
-            complete = addDiscovered("site map", this::discoverSitemapPages, pages, list);
+            complete &= addDiscovered("site map", this::discoverSitemapPages, pages, list);
         }
         LOG.info("Loading {} site pages", pages.size());
 
@@ -435,6 +451,143 @@ public class UrlController {
         } catch (Exception e) {
             LOG.error("Could not read the {} - only listed sources are loaded and nothing is removed", what, e);
             return false;
+        }
+    }
+
+    /** Public pages and documents found on the SCGE Platform. */
+    private record PlatformContent(List<Source> pages, List<Source> documents) {}
+
+    /**
+     * Crawl the public part of this server's SCGE Platform, starting from the home page and the
+     * platform pages in the page list. Only paths that need no login are followed, and a page
+     * that redirects to the login is skipped. Linked downloads (IND templates, forms, regulatory
+     * documents) are collected as documents.
+     */
+    private synchronized PlatformContent crawlPlatform() throws IOException, InterruptedException {
+        if (platformContent != null) {
+            return platformContent;
+        }
+        String root = platformBaseUrl + "/platform";
+        Deque<String> queue = new ArrayDeque<>();
+        queue.add(root + "/home");
+        for (Source listed : readSourceList(pagesFile, "site-pages.txt").sources()) {
+            if (listed.url().startsWith(root + "/")) {
+                queue.add(listed.url());
+            }
+        }
+
+        Set<String> seen = new HashSet<>();
+        List<Source> pages = new ArrayList<>();
+        Map<String, Source> documents = new LinkedHashMap<>();
+        while (!queue.isEmpty() && seen.size() < MAX_PLATFORM_PAGES) {
+            String url = queue.poll();
+            if (!seen.add(normalizeUrl(url))) {
+                continue;
+            }
+            HttpResponse<String> response = http.send(
+                    HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(1)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            String contentType = response.headers().firstValue("Content-Type").orElse("");
+            if (response.statusCode() != 200 || !response.uri().toString().startsWith(root + "/")
+                    || response.uri().getPath().contains("/login") || !contentType.contains("html")) {
+                LOG.info("Not a public SCGE Platform page, skipped: {} (HTTP {}, {})", url, response.statusCode(), response.uri());
+                continue;
+            }
+            pages.add(new Source(url, null, publicLink(url)));
+
+            for (Element anchor : Jsoup.parse(response.body(), url).select("a[href]")) {
+                String href = anchor.absUrl("href").replaceAll("#.*$", "");
+                if (!href.startsWith(root + "/")) {
+                    continue;
+                }
+                String path = href.substring(root.length());
+                if (startsWithAny(path, PUBLIC_PLATFORM_DOCUMENTS)) {
+                    String documentUrl = encodeUrl(href);
+                    String name = platformDocumentName(documentUrl);
+                    if (name != null) {
+                        // The same file is linked with and without quotes around parameters
+                        documents.putIfAbsent(normalizeUrl(documentUrl).replace("'", ""),
+                                new Source(documentUrl, name, publicLink(documentUrl)));
+                    }
+                } else if (!path.contains("?") && startsWithAny(path, PUBLIC_PLATFORM_PAGES)
+                        && !startsWithAny(path, SKIPPED_PLATFORM_PAGES)) {
+                    queue.add(encodeUrl(href));
+                }
+            }
+        }
+        if (!queue.isEmpty()) {
+            LOG.warn("Stopped crawling the SCGE Platform after {} pages", MAX_PLATFORM_PAGES);
+        }
+        platformContent = new PlatformContent(pages, new ArrayList<>(documents.values()));
+        LOG.info("SCGE Platform: {} public pages, {} documents", pages.size(), documents.size());
+        return platformContent;
+    }
+
+    private static boolean startsWithAny(String path, List<String> prefixes) {
+        return prefixes.stream().anyMatch(path::startsWith);
+    }
+
+    /**
+     * Name of a linked platform document (its file name without extension), or null if it is not
+     * a document type that is embedded.
+     */
+    private static String platformDocumentName(String url) {
+        String decoded = normalizeUrl(url);
+        String file;
+        int param = Math.max(decoded.indexOf("filename="), decoded.indexOf("documentName="));
+        if (param >= 0) {
+            file = decoded.substring(decoded.indexOf('=', param) + 1).replaceAll("&.*$", "").replace("'", "").trim();
+        } else {
+            file = decoded.substring(decoded.lastIndexOf('/') + 1).replaceAll("\\?.*$", "");
+        }
+        String extension = file.contains(".") ? file.substring(file.lastIndexOf('.') + 1).toLowerCase() : "";
+        return DOCUMENT_EXTENSIONS.contains(extension) && !extension.equals("md") ? stripExtension(file) : null;
+    }
+
+    /**
+     * Embed the glossary of the SCGE Platform (definitions table) as one source, cited by the
+     * Trial Browser, where the glossary is shown.
+     *
+     * @return the glossary's file name, or null if it could not be loaded
+     */
+    public String loadGlossary() {
+        try {
+            List<Definition> definitions = new DefinitionDAO().getAllDefinitions();
+            if (definitions.isEmpty()) {
+                LOG.warn("No definitions in the SCGE Platform database - glossary skipped");
+                return null;
+            }
+            Map<String, StringBuilder> byField = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            for (Definition definition : definitions) {
+                String term = definition.getTerm() == null ? "" : definition.getTerm().trim();
+                String text = definition.getDefinition() == null ? "" : definition.getDefinition().trim();
+                if (term.isEmpty() || text.isEmpty()) {
+                    continue;
+                }
+                String field = definition.getField() == null || definition.getField().isBlank()
+                        ? "General" : definition.getField().trim();
+                byField.computeIfAbsent(field, f -> new StringBuilder())
+                        .append("- ").append(term).append(" (").append(field).append("): ").append(text).append("\n");
+            }
+            StringBuilder glossary = new StringBuilder(
+                    "Glossary of terms used in the SCGE Platform Gene Therapy Trial Browser.\n");
+            byField.forEach((field, terms) -> glossary.append("\n").append(field).append(":\n").append(terms));
+
+            String fileName = GLOSSARY_NAME + ":" + publicBaseUrl + "/platform/data/search/ClinicalTrial";
+            Map<String, Object> metadata = new HashMap<>();
+            metadata.put("filename", fileName);
+            LoadResult result = replaceSource(fileName, splitAndLabel(List.of(new Document(glossary.toString(), metadata))));
+            LOG.info("Glossary: {} definitions, {}", definitions.size(), result);
+
+            for (String stored : repository.findDistinctFileNames()) {
+                if (stored != null && stored.startsWith(GLOSSARY_NAME + ":") && !stored.equals(fileName)) {
+                    removeSource(stored, repository.findByFileName(stored));
+                }
+            }
+            return fileName;
+        } catch (Exception e) {
+            LOG.error("Failed to load the glossary (existing entries kept)", e);
+            return null;
         }
     }
 
@@ -636,6 +789,7 @@ public class UrlController {
         }
         List<Source> documents = new ArrayList<>(list.sources());
         boolean complete = addDiscovered("regulatory documents page", this::discoverRegulatoryDocuments, documents, list);
+        complete &= addDiscovered("SCGE Platform", () -> crawlPlatform().documents(), documents, list);
         if (!documentsListUrl.isEmpty()) {
             complete &= addDiscovered("documents folder", this::discoverFolderDocuments, documents, list);
         }
@@ -712,7 +866,7 @@ public class UrlController {
         }
         List<String> removed = new ArrayList<>();
         for (String fileName : repository.findDistinctFileNames()) {
-            if (fileName != null && fileName.contains(":http")
+            if (fileName != null && fileName.contains(":http") && !fileName.startsWith(GLOSSARY_NAME + ":")
                     && !listedPages.contains(fileName) && !listedDocuments.contains(fileName)
                     && isLoadedByPipeline(fileName)) {
                 removeSource(fileName, repository.findByFileName(fileName));
@@ -822,7 +976,7 @@ public class UrlController {
             // Scanned PDFs (page images, e.g. some redacted documents) have no text layer
             int textLength = documents.stream().mapToInt(doc -> doc.getContent().trim().length()).sum();
             if (textLength < MIN_DOCUMENT_TEXT) {
-                LOG.warn("Document has almost no extractable text ({} chars) - probably a scanned PDF, skipped{}: {}",
+                LOG.warn("Document has almost no extractable text ({} chars) - probably a scanned PDF or a blank form, skipped{}: {}",
                         textLength, ocrAvailable ? "" : " (install Tesseract to read scanned PDFs)", fileName);
                 return null;
             }
@@ -884,7 +1038,12 @@ public class UrlController {
     private static String pageName(List<Document> content, String url) {
         Object title = content.get(0).getMetadata().get("title");
         String name = title == null ? "" : title.toString();
-        name = name.replaceAll("\\s+[\u2013\u2014|-]\\s+" + SITE_TITLE_SUFFIX + "\\s*$", "");
+        name = name.replaceAll("\\s+[\u2013\u2014|-]\\s+" + SITE_TITLE_SUFFIX + "\\s*$", "")
+                .replaceFirst("^\\s*SCGE Platform\\s*[\u2013\u2014|-]\\s*", "");
+        if (name.isBlank() || name.trim().equals("SCGE Platform")) {
+            // Platform pages without their own title: use the page heading (first line of text)
+            name = content.get(0).getContent().trim().lines().findFirst().orElse("").replaceAll(":\\s*$", "");
+        }
         name = name.codePoints()
                 .filter(c -> c < 0x10000 && Character.getType(c) != Character.OTHER_SYMBOL && c != 0xFE0F)
                 .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)

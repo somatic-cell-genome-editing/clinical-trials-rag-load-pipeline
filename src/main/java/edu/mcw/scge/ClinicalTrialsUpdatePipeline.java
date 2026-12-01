@@ -40,6 +40,7 @@ public class ClinicalTrialsUpdatePipeline implements CommandLineRunner {
 
             // Clinical trials, then public SCGE pages and documents; each part logs its own failures
             urlController.loadClinicalTrials();
+            urlController.loadGlossary();
             Set<String> pages = urlController.loadSitePages();
             Set<String> documents = urlController.loadWebDocuments();
             urlController.removeUnlistedWebSources(pages, documents);
