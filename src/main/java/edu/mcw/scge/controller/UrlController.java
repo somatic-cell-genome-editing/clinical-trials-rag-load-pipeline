@@ -241,9 +241,8 @@ public class UrlController {
                             "https://stage.scge.mcw.edu/assistant/docs", "https://scge.mcw.edu");
                 }
                 if (SCGEContext.isDev()) {
-                    // dev has no /assistant/docs folder
                     return new ServerSites("dev", "https://dev.scge.mcw.edu",
-                            "https://scge.mcw.edu/assistant/docs", "https://dev.scge.mcw.edu");
+                            "https://dev.scge.mcw.edu/assistant/docs", "https://dev.scge.mcw.edu");
                 }
             } catch (Exception e) {
                 LOG.warn("Could not determine which SCGE server this is", e);

@@ -3,8 +3,8 @@
 # Documents linked from the public regulatory documents page and the files in /assistant/docs
 # (listed by the chat app's /document-list) are found automatically and named after their file,
 # so new documents need no change here. Exclude a document with "! URL".
-# {docs} is this server's /assistant/docs folder (stage.scge.mcw.edu on stage; scge.mcw.edu on
-# dev, which has none) and {platform} this server's SCGE Platform. Stored links use
+# {docs} is this server's /assistant/docs folder (stage.scge.mcw.edu on stage, dev.scge.mcw.edu
+# on dev) and {platform} this server's SCGE Platform. Stored links use
 # pipeline.public-base-url (production links on stage, whose data is copied to production).
 # Byte-identical files are embedded once, under the first name. Unchanged files are not read
 # again. Scanned PDFs are read with OCR when Tesseract is installed, otherwise skipped.
