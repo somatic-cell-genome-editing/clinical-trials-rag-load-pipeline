@@ -657,6 +657,11 @@ public class UrlController {
      */
     private List<Source> discoverFolderDocuments() throws IOException, InterruptedException {
         List<String> files = new ObjectMapper().readValue(fetchText(documentsListUrl), new TypeReference<List<String>>() {});
+        // An empty folder is a setup problem (e.g. rag.documents-dir not set), not "no documents"
+        if (files.isEmpty()) {
+            throw new IOException("The documents folder is empty (" + documentsListUrl
+                    + ") - check rag.documents-dir in the chat app");
+        }
         List<Source> found = new ArrayList<>();
         for (String file : files) {
             String extension = file.contains(".") ? file.substring(file.lastIndexOf('.') + 1).toLowerCase() : "";
