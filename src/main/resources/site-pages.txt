@@ -1,9 +1,13 @@
 # Public SCGE pages embedded for the chatbot by clinical-trials-rag-load-pipeline.
 # One page per line: URL | name shown as the source in chatbot answers.
+# Pages and posts in the WordPress site map (pipeline.sitemap-url) are found automatically and
+# named after their title, so new site pages need no change here. List a page here only to give
+# it a better name or to add a page that is not in the site map; exclude a site map page with
+# "! URL".
 # {platform} is read from this server's SCGE Platform (stage.scge.mcw.edu on stage,
 # dev.scge.mcw.edu on dev) and linked on pipeline.public-base-url (production links on stage,
 # whose data is copied to production). Only public pages - nothing behind the login.
-# Pages removed from this list are removed from the embeddings on the next run.
+# Pages removed from the site map or this list are removed from the embeddings on the next run.
 # Override the whole list with pipeline.pages-file=/path/to/file in application.properties.
 
 # SCGE Platform
@@ -34,3 +38,11 @@ https://scge.mcw.edu/phase-2-publications/ | SCGE Phase 2 Publications
 https://scge.mcw.edu/publications-by-project/ | SCGE Publications by Project
 https://scge.mcw.edu/scge-resources/ | Genome Editing Researcher Resources
 https://scge.mcw.edu/meet-the-expert/ | Meet the Expert Webinar Series
+
+# Site map pages that are not embedded: test, outdated, duplicate and form pages
+! https://scge.mcw.edu/image-map-test/
+! https://scge.mcw.edu/about-the-scge-old/
+! https://scge.mcw.edu/asgct/ | duplicate of asgct-2023
+! https://scge.mcw.edu/publications-2/ | empty
+! https://scge.mcw.edu/contact/
+! https://scge.mcw.edu/newsletter-sign-up/

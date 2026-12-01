@@ -1,10 +1,14 @@
-# Public PDF documents embedded for the chatbot by clinical-trials-rag-load-pipeline.
+# Public documents embedded for the chatbot by clinical-trials-rag-load-pipeline.
 # One document per line: URL | name shown as the source in chatbot answers.
+# Documents linked from the public regulatory documents page and the files in /assistant/docs
+# (listed by the chat app's /document-list) are found automatically and named after their file,
+# so new documents need no change here. Exclude a document with "! URL".
 # {docs} is this server's /assistant/docs folder (stage.scge.mcw.edu on stage; scge.mcw.edu on
 # dev, which has none) and {platform} this server's SCGE Platform. Stored links use
 # pipeline.public-base-url (production links on stage, whose data is copied to production).
-# Byte-identical files are embedded once, under the first name listed. Documents removed from
-# this list are removed from the embeddings on the next run.
+# Byte-identical files are embedded once, under the first name. Unchanged files are not read
+# again. Scanned PDFs are read with OCR when Tesseract is installed, otherwise skipped.
+# Documents that disappear are removed from the embeddings on the next run.
 # Override the whole list with pipeline.documents-file=/path/to/file in application.properties.
 
 # SCGE regulatory documents (pre-IND briefing books, FDA responses, meeting summaries)

@@ -13,6 +13,12 @@ import edu.mcw.scge.repository.DocumentEmbeddingOpenAIRepository;
 import edu.mcw.scge.model.DocumentEmbeddingOpenAI;
 import edu.mcw.scge.dao.DataSourceFactory;
 import edu.mcw.scge.dao.implementation.ClinicalTrailDAO;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.tika.parser.ocr.TesseractOCRParser;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
+import org.jsoup.parser.Parser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -33,6 +39,8 @@ import javax.sql.DataSource;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -42,10 +50,13 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,6 +72,13 @@ public class UrlController {
     private static final Set<String> DOCUMENT_EXTENSIONS = Set.of("pdf", "docx", "doc", "md", "txt");
     // Documents with less extractable text than this are skipped as scanned images
     private static final int MIN_DOCUMENT_TEXT = 500;
+    // Pages with less extracted text than this are skipped (empty, broken or placeholder pages)
+    private static final int MIN_PAGE_TEXT = 300;
+    // Part of every document's content hash; change it when document reading or chunking changes
+    // so that unchanged files are read and embedded again
+    private static final String DOCUMENT_PROCESSING_VERSION = "1";
+    // Suffix WordPress adds to page titles
+    private static final String SITE_TITLE_SUFFIX = "Somatic Cell Gene Editing";
 
     private final VectorStore openaiVectorStore;
     private final DocumentPreprocessor preprocessor;
@@ -74,6 +92,16 @@ public class UrlController {
     // Host written into stored source links; stage data is copied to production, so stage links to production
     private final String publicBaseUrl;
     private final String documentsDir;
+    // WordPress site map; pages in it that are not in the page list are found automatically
+    private final String sitemapUrl;
+    // Chat app's /document-list, listing the files in /assistant/docs
+    private final String documentsListUrl;
+    // Scanned PDFs are read with OCR when Tesseract is installed
+    private final boolean ocrAvailable;
+    private final HttpClient http = HttpClient.newBuilder()
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .connectTimeout(Duration.ofSeconds(30))
+            .build();
     // Dry run: read everything and report what would change, without calling OpenAI or changing the database
     private boolean dryRun;
     private final double embeddingPricePerMillionTokens;
@@ -95,6 +123,8 @@ public class UrlController {
                          @Value("${pipeline.documents-base-url:}") String documentsBaseUrl,
                          @Value("${pipeline.public-base-url:}") String publicBaseUrl,
                          @Value("${pipeline.documents-dir:}") String documentsDir,
+                         @Value("${pipeline.sitemap-url:https://scge.mcw.edu/wp-sitemap.xml}") String sitemapUrl,
+                         @Value("${pipeline.documents-list-url:}") String documentsListUrl,
                          @Value("${pipeline.dry-run:false}") boolean dryRun,
                          @Value("${pipeline.embedding-price-per-million-tokens:0.13}") double embeddingPricePerMillionTokens){
         this.openaiVectorStore = openaiVectorStore;
@@ -112,8 +142,28 @@ public class UrlController {
         this.pagesFile = pagesFile;
         this.documentsFile = documentsFile;
         this.documentsDir = documentsDir;
+        this.sitemapUrl = sitemapUrl.trim();
+        // The chat app serves /docs and /document-list from the same context
+        this.documentsListUrl = !documentsListUrl.isBlank() ? documentsListUrl.trim()
+                : this.documentsBaseUrl.endsWith("/docs")
+                        ? this.documentsBaseUrl.substring(0, this.documentsBaseUrl.length() - "/docs".length()) + "/document-list"
+                        : "";
+        this.ocrAvailable = tesseractInstalled();
+        LOG.info("Discovery: site map {}, documents list {}. OCR for scanned PDFs: {}",
+                this.sitemapUrl.isEmpty() ? "off" : this.sitemapUrl,
+                this.documentsListUrl.isEmpty() ? "off" : this.documentsListUrl,
+                ocrAvailable ? "on (Tesseract)" : "off (Tesseract is not installed - scanned PDFs are skipped)");
         this.dryRun = dryRun;
         this.embeddingPricePerMillionTokens = embeddingPricePerMillionTokens;
+    }
+
+    private static boolean tesseractInstalled() {
+        try {
+            return new TesseractOCRParser().hasTesseract();
+        } catch (Exception | LinkageError e) {
+            LOG.warn("Could not check for Tesseract", e);
+            return false;
+        }
     }
 
     public void setDryRun(boolean dryRun) {
@@ -282,39 +332,53 @@ public class UrlController {
     private enum LoadResult { ADDED, UPDATED, UNCHANGED }
 
     /**
-     * Embed the public SCGE pages listed in site-pages.txt (or pipeline.pages-file). Pages are
-     * stored as "name:url" so the chatbot cites them by URL.
+     * Embed the public SCGE pages listed in site-pages.txt (or pipeline.pages-file) and the pages
+     * in the WordPress site map that are not listed or excluded. Pages are stored as "name:url" so
+     * the chatbot cites them by URL; pages found in the site map are named after their title.
      *
-     * @return the file names of the listed pages, or null if the list could not be read
+     * @return the file names of the pages to keep, or null if the list or site map could not be
+     * read (nothing is then removed)
      */
     public Set<String> loadSitePages() {
-        List<String[]> pages;
+        SourceList list;
         try {
-            pages = readSourceList(pagesFile, "site-pages.txt");
+            list = readSourceList(pagesFile, "site-pages.txt");
         } catch (Exception e) {
             LOG.error("Could not read the page list - site pages skipped", e);
             return null;
         }
+        List<Source> pages = new ArrayList<>(list.sources());
+        boolean complete = true;
+        if (!sitemapUrl.isEmpty()) {
+            complete = addDiscovered("site map", this::discoverSitemapPages, pages, list);
+        }
         LOG.info("Loading {} site pages", pages.size());
 
+        List<String> storedFileNames = repository.findDistinctFileNames();
         Set<String> listed = new HashSet<>();
         List<String> added = new ArrayList<>();
         List<String> updated = new ArrayList<>();
         List<String> unchanged = new ArrayList<>();
         List<String> failed = new ArrayList<>();
 
-        for (String[] page : pages) {
-            String url = page[0];
-            String fileName = page[1] + ":" + page[2];
-            listed.add(fileName);
+        for (Source page : pages) {
+            String url = page.url();
+            // Listed pages keep what is stored if they fail; found pages are matched by link
+            if (page.name() != null) {
+                listed.add(page.name() + ":" + page.link());
+            } else {
+                storedFileNames.stream().filter(name -> name != null && name.endsWith(":" + page.link()))
+                        .forEach(listed::add);
+            }
             try {
-                List<Document> chunks = buildChunks(url, fileName);
-                if (chunks == null) {
+                List<Document> content = fetchPage(url);
+                if (content == null) {
                     failed.add(url);
-                    LOG.error("Failed to load page: {} (existing entries kept)", url);
                     continue;
                 }
-                switch (replaceSource(fileName, chunks)) {
+                String fileName = (page.name() != null ? page.name() : pageName(content, url)) + ":" + page.link();
+                listed.add(fileName);
+                switch (replaceSource(fileName, chunksFor(content, fileName))) {
                     case ADDED -> added.add(url);
                     case UPDATED -> updated.add(url);
                     case UNCHANGED -> unchanged.add(url);
@@ -325,19 +389,137 @@ public class UrlController {
             }
         }
 
-        LOG.info("Site pages complete. Listed: {}, Added: {}, Updated: {}, Unchanged: {}, Failed: {}",
+        LOG.info("Site pages complete. Pages: {}, Added: {}, Updated: {}, Unchanged: {}, Failed: {}",
                 pages.size(), added.size(), updated.size(), unchanged.size(), failed.size());
         LOG.info("Failed pages: {}", failed);
-        return listed;
+        return complete ? listed : null;
+    }
+
+    /** A page or document to load: the URL to read, the source name (null: use the page title) and the link to store. */
+    private record Source(String url, String name, String link) {}
+
+    /** The sources of a list file and the URLs it excludes from discovery ("! URL" lines). */
+    private record SourceList(List<Source> sources, Set<String> excluded) {}
+
+    @FunctionalInterface
+    private interface Discovery {
+        List<Source> find() throws Exception;
+    }
+
+    /**
+     * Add the sources a discovery finds that are not already in the list or excluded.
+     *
+     * @return false if the discovery failed
+     */
+    private boolean addDiscovered(String what, Discovery discovery, List<Source> sources, SourceList list) {
+        Set<String> known = new HashSet<>(list.excluded());
+        for (Source source : sources) {
+            known.add(normalizeUrl(source.url()));
+            known.add(normalizeUrl(source.link()));
+        }
+        try {
+            List<Source> found = new ArrayList<>();
+            for (Source source : discovery.find()) {
+                String url = normalizeUrl(source.url());
+                String link = normalizeUrl(source.link());
+                if (!known.contains(url) && !known.contains(link)) {
+                    known.add(url);
+                    known.add(link);
+                    found.add(source);
+                }
+            }
+            sources.addAll(found);
+            LOG.info("Found {} sources in the {} that are not in the list: {}", found.size(), what,
+                    found.stream().map(Source::url).collect(Collectors.toList()));
+            return true;
+        } catch (Exception e) {
+            LOG.error("Could not read the {} - only listed sources are loaded and nothing is removed", what, e);
+            return false;
+        }
+    }
+
+    /**
+     * Pages and posts in the WordPress site map (categories and authors are lists of posts, not content).
+     */
+    private List<Source> discoverSitemapPages() throws IOException, InterruptedException {
+        List<Source> pages = new ArrayList<>();
+        Deque<String> sitemaps = new ArrayDeque<>(List.of(sitemapUrl));
+        Set<String> seen = new HashSet<>();
+        while (!sitemaps.isEmpty()) {
+            String sitemap = sitemaps.poll();
+            if (!seen.add(sitemap)) {
+                continue;
+            }
+            org.jsoup.nodes.Document xml = Jsoup.parse(fetchText(sitemap), sitemap, Parser.xmlParser());
+            for (Element loc : xml.select("sitemap > loc")) {
+                String child = loc.text().trim();
+                if (!child.contains("taxonom") && !child.contains("users")) {
+                    sitemaps.add(child);
+                }
+            }
+            for (Element loc : xml.select("url > loc")) {
+                String url = loc.text().trim();
+                pages.add(new Source(url, null, url));
+            }
+        }
+        return pages;
+    }
+
+    /**
+     * Documents linked from this server's public regulatory documents page.
+     */
+    private List<Source> discoverRegulatoryDocuments() throws IOException, InterruptedException {
+        String page = platformBaseUrl + "/platform/public/documents/regulatory";
+        org.jsoup.nodes.Document html = Jsoup.parse(fetchText(page), page);
+        Map<String, Source> found = new LinkedHashMap<>();
+        for (Element link : html.select("a[href*=/public/download/regulatory]")) {
+            String url = encodeUrl(link.absUrl("href"));
+            String decoded = normalizeUrl(url);
+            int param = decoded.indexOf("documentName=");
+            if (param < 0) {
+                continue;
+            }
+            String name = decoded.substring(param + "documentName=".length()).replace("'", "").trim();
+            found.putIfAbsent(decoded, new Source(url, stripExtension(name), publicLink(url)));
+        }
+        return new ArrayList<>(found.values());
+    }
+
+    /**
+     * Documents in the chat app's /assistant/docs folder, listed by its /document-list.
+     */
+    private List<Source> discoverFolderDocuments() throws IOException, InterruptedException {
+        List<String> files = new ObjectMapper().readValue(fetchText(documentsListUrl), new TypeReference<List<String>>() {});
+        List<Source> found = new ArrayList<>();
+        for (String file : files) {
+            String extension = file.contains(".") ? file.substring(file.lastIndexOf('.') + 1).toLowerCase() : "";
+            // .md files are text copies of PDFs uploaded through the chat app
+            if (!DOCUMENT_EXTENSIONS.contains(extension) || extension.equals("md")) {
+                continue;
+            }
+            String url = documentsBaseUrl + "/" + URLEncoder.encode(file, StandardCharsets.UTF_8).replace("+", "%20");
+            found.add(new Source(url, stripExtension(file), publicLink(url)));
+        }
+        return found;
+    }
+
+    private String fetchText(String url) throws IOException, InterruptedException {
+        HttpResponse<String> response = http.send(
+                HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(1)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw new IOException("HTTP " + response.statusCode() + " from " + url);
+        }
+        return response.body();
     }
 
     /**
      * Lines of "URL | name" from the given file, or from the classpath resource when no file is
-     * configured. Returns {URL to read, name, link to store}: {platform} and {docs} are read from
-     * this server's sites (pipeline.platform-base-url, pipeline.documents-base-url) and linked on
-     * pipeline.public-base-url.
+     * configured, and "! URL" lines excluding a URL from discovery. {platform} and {docs} are read
+     * from this server's sites (pipeline.platform-base-url, pipeline.documents-base-url) and
+     * linked on pipeline.public-base-url.
      */
-    private List<String[]> readSourceList(String file, String resource) throws IOException {
+    private SourceList readSourceList(String file, String resource) throws IOException {
         List<String> lines;
         if (file.isBlank()) {
             try (InputStream in = new ClassPathResource(resource).getInputStream()) {
@@ -347,44 +529,115 @@ public class UrlController {
             lines = Files.readAllLines(Path.of(file), StandardCharsets.UTF_8);
         }
 
-        String platform = platformBaseUrl + "/platform";
-        String publicPlatform = publicBaseUrl + "/platform";
-        String publicDocs = publicBaseUrl + "/assistant/docs";
-        List<String[]> pages = new ArrayList<>();
+        List<Source> sources = new ArrayList<>();
+        Set<String> excluded = new HashSet<>();
         for (String line : lines) {
             String trimmed = line.trim();
             if (trimmed.isEmpty() || trimmed.startsWith("#")) {
                 continue;
             }
+            boolean exclude = trimmed.startsWith("!");
+            if (exclude) {
+                trimmed = trimmed.substring(1).trim();
+            }
             int bar = trimmed.indexOf('|');
             String entry = (bar >= 0 ? trimmed.substring(0, bar) : trimmed).trim();
-            String url = entry.replace("{platform}", platform).replace("{docs}", documentsBaseUrl);
+            String url = entry.replace("{platform}", platformBaseUrl + "/platform").replace("{docs}", documentsBaseUrl);
             // Link stored with the source (what the chatbot shows), e.g. production links on stage
-            String link = entry.replace("{platform}", publicPlatform).replace("{docs}", publicDocs);
+            String link = entry.replace("{platform}", publicBaseUrl + "/platform")
+                    .replace("{docs}", publicBaseUrl + "/assistant/docs");
+            if (exclude) {
+                excluded.add(normalizeUrl(url));
+                excluded.add(normalizeUrl(link));
+                continue;
+            }
             String name = bar >= 0 ? trimmed.substring(bar + 1).trim() : "";
             if (name.isEmpty() || name.contains(":http")) {
                 name = link;
             }
-            pages.add(new String[]{url, name, link});
+            sources.add(new Source(url, name, link));
         }
-        return pages;
+        return new SourceList(sources, excluded);
+    }
+
+    /**
+     * Link stored for a URL read from this server: production links on stage.
+     */
+    private String publicLink(String url) {
+        if (url.startsWith(platformBaseUrl + "/platform")) {
+            return publicBaseUrl + url.substring(platformBaseUrl.length());
+        }
+        if (url.startsWith(documentsBaseUrl + "/")) {
+            return publicBaseUrl + "/assistant/docs" + url.substring(documentsBaseUrl.length());
+        }
+        return url;
+    }
+
+    /**
+     * URL for comparing: decoded, https, without a trailing slash.
+     */
+    private static String normalizeUrl(String url) {
+        String decoded;
+        try {
+            decoded = URLDecoder.decode(url.replace("+", "%2B"), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            decoded = url;
+        }
+        decoded = decoded.trim().replaceFirst("^http://", "https://");
+        while (decoded.endsWith("/")) {
+            decoded = decoded.substring(0, decoded.length() - 1);
+        }
+        return decoded;
+    }
+
+    /**
+     * Percent-encode characters that are not allowed in a URL (spaces, quotes, parentheses, commas),
+     * leaving existing %XX escapes alone.
+     */
+    private static String encodeUrl(String url) {
+        StringBuilder encoded = new StringBuilder();
+        byte[] bytes = url.getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < bytes.length; i++) {
+            int b = bytes[i] & 0xff;
+            boolean escape = b == '%' && i + 2 < bytes.length
+                    && Character.digit(bytes[i + 1], 16) >= 0 && Character.digit(bytes[i + 2], 16) >= 0;
+            if (escape || (b < 128 && (Character.isLetterOrDigit(b) || "-._~:/?#[]@!$&*+;=".indexOf(b) >= 0))) {
+                encoded.append((char) b);
+            } else {
+                encoded.append('%').append(String.format("%02X", b));
+            }
+        }
+        return encoded.toString();
+    }
+
+    private static String stripExtension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
     }
 
 
     /**
-     * Download and embed the public PDF documents listed in site-documents.txt (or
-     * pipeline.documents-file). Byte-identical files are embedded once, under the first name
-     * listed. Documents are stored as "name:url" so the chatbot cites them by URL.
+     * Download and embed the public documents listed in site-documents.txt (or
+     * pipeline.documents-file), linked from the public regulatory documents page, and in the chat
+     * app's /assistant/docs folder. Byte-identical files are embedded once, under the first name.
+     * A file that has not changed since it was embedded is not read again. Documents are stored
+     * as "name:url" so the chatbot cites them by URL.
      *
-     * @return the file names of the listed documents, or null if the list could not be read
+     * @return the file names of the documents to keep, or null if the list, the regulatory page or
+     * the documents folder could not be read (nothing is then removed)
      */
     public Set<String> loadWebDocuments() {
-        List<String[]> documents;
+        SourceList list;
         try {
-            documents = readSourceList(documentsFile, "site-documents.txt");
+            list = readSourceList(documentsFile, "site-documents.txt");
         } catch (Exception e) {
             LOG.error("Could not read the document list - documents skipped", e);
             return null;
+        }
+        List<Source> documents = new ArrayList<>(list.sources());
+        boolean complete = addDiscovered("regulatory documents page", this::discoverRegulatoryDocuments, documents, list);
+        if (!documentsListUrl.isEmpty()) {
+            complete &= addDiscovered("documents folder", this::discoverFolderDocuments, documents, list);
         }
         LOG.info("Loading {} documents", documents.size());
 
@@ -395,55 +648,56 @@ public class UrlController {
         List<String> unchanged = new ArrayList<>();
         List<String> duplicates = new ArrayList<>();
         List<String> failed = new ArrayList<>();
-        HttpClient http = HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(30))
-                .build();
 
-        for (String[] document : documents) {
-            String url = document[0];
-            String fileName = document[1] + ":" + document[2];
+        for (Source document : documents) {
+            String url = document.url();
+            String fileName = document.name() + ":" + document.link();
             try {
                 HttpResponse<byte[]> response = http.send(
                         HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(3)).GET().build(),
                         HttpResponse.BodyHandlers.ofByteArray());
                 if (response.statusCode() != 200 || response.body().length == 0) {
                     listed.add(fileName);   // keep what is stored until the file is back
-                    failed.add(document[1] + " (HTTP " + response.statusCode() + ")");
+                    failed.add(document.name() + " (HTTP " + response.statusCode() + ")");
                     continue;
                 }
 
                 String fileHash = HexFormat.of().formatHex(
                         MessageDigest.getInstance("SHA-256").digest(response.body()));
-                String firstName = firstNameByFileHash.putIfAbsent(fileHash, document[1]);
+                String firstName = firstNameByFileHash.putIfAbsent(fileHash, document.name());
                 if (firstName != null) {
-                    duplicates.add(document[1] + " = " + firstName);
+                    duplicates.add(document.name() + " = " + firstName);
                     continue;
                 }
                 listed.add(fileName);
 
-                List<Document> chunks = buildDocumentChunks(new ByteArrayResource(response.body()), fileName);
-                if (chunks == null) {
-                    failed.add(document[1]);
+                String hash = documentHash(response.body());
+                if (isStoredWithHash(fileName, hash)) {
+                    unchanged.add(document.name());
                     continue;
                 }
-                switch (replaceSource(fileName, chunks)) {
-                    case ADDED -> added.add(document[1]);
-                    case UPDATED -> updated.add(document[1]);
-                    case UNCHANGED -> unchanged.add(document[1]);
+                List<Document> chunks = buildDocumentChunks(new ByteArrayResource(response.body()), fileName);
+                if (chunks == null) {
+                    failed.add(document.name());
+                    continue;
+                }
+                switch (replaceSource(fileName, chunks, hash)) {
+                    case ADDED -> added.add(document.name());
+                    case UPDATED -> updated.add(document.name());
+                    case UNCHANGED -> unchanged.add(document.name());
                 }
             } catch (Exception e) {
                 listed.add(fileName);
-                failed.add(document[1]);
+                failed.add(document.name());
                 LOG.error("Exception loading document: {} (existing entries kept)", url, e);
             }
         }
 
-        LOG.info("Documents complete. Listed: {}, Added: {}, Updated: {}, Unchanged: {}, Duplicates skipped: {}, Failed: {}",
+        LOG.info("Documents complete. Documents: {}, Added: {}, Updated: {}, Unchanged: {}, Duplicates skipped: {}, Failed: {}",
                 documents.size(), added.size(), updated.size(), unchanged.size(), duplicates.size(), failed.size());
         LOG.info("Duplicate documents (embedded under the first name): {}", duplicates);
         LOG.info("Failed documents: {}", failed);
-        return listed;
+        return complete ? listed : null;
     }
 
     /**
@@ -516,12 +770,17 @@ public class UrlController {
             String fileName = file.getFileName().toString();
             present.add(fileName);
             try {
+                String hash = documentHash(Files.readAllBytes(file));
+                if (isStoredWithHash(fileName, hash)) {
+                    unchanged.add(fileName);
+                    continue;
+                }
                 List<Document> chunks = buildDocumentChunks(new FileSystemResource(file), fileName);
                 if (chunks == null) {
                     failed.add(fileName);
                     continue;
                 }
-                switch (replaceSource(fileName, chunks)) {
+                switch (replaceSource(fileName, chunks, hash)) {
                     case ADDED -> added.add(fileName);
                     case UPDATED -> updated.add(fileName);
                     case UNCHANGED -> unchanged.add(fileName);
@@ -563,8 +822,8 @@ public class UrlController {
             // Scanned PDFs (page images, e.g. some redacted documents) have no text layer
             int textLength = documents.stream().mapToInt(doc -> doc.getContent().trim().length()).sum();
             if (textLength < MIN_DOCUMENT_TEXT) {
-                LOG.warn("Document has almost no extractable text ({} chars) - probably a scanned PDF, skipped: {}",
-                        textLength, fileName);
+                LOG.warn("Document has almost no extractable text ({} chars) - probably a scanned PDF, skipped{}: {}",
+                        textLength, ocrAvailable ? "" : " (install Tesseract to read scanned PDFs)", fileName);
                 return null;
             }
 
@@ -603,34 +862,48 @@ public class UrlController {
     }
 
     /**
-     * Fetch a page and turn it into labeled chunks. Returns null if the page could not be read.
+     * Fetch a page. Returns null if it could not be read or has almost no text.
      */
-    private List<Document> buildChunks(String urlString, String fileName) {
-        try {
-            // Fetch content from URL
-            UrlDocumentReader documentReader = new UrlDocumentReader(urlString);
-            List<Document> documents = documentReader.get();
-
-            if (documents.isEmpty()) {
-                LOG.error("Failed to fetch content from URL: {}", urlString);
-                return null;
-            }
-
-            // Fix the metadata issue - add filename by creating new documents with mutable metadata
-            List<Document> documentsWithFilename = documents.stream()
-                    .map(doc -> {
-                        Map<String, Object> mutableMetadata = new HashMap<>(doc.getMetadata());
-                        mutableMetadata.put("filename", fileName);
-                        return new Document(doc.getContent(), mutableMetadata);
-                    })
-                    .collect(Collectors.toList());
-
-            return splitAndLabel(documentsWithFilename);
-
-        } catch (Exception e) {
-            LOG.error("Error processing URL: {}", urlString, e);
+    private List<Document> fetchPage(String url) {
+        List<Document> documents = new UrlDocumentReader(url).get();
+        if (documents.isEmpty()) {
+            LOG.error("Failed to fetch page: {} (existing entries kept)", url);
             return null;
         }
+        int length = documents.stream().mapToInt(doc -> doc.getContent().trim().length()).sum();
+        if (length < MIN_PAGE_TEXT) {
+            LOG.warn("Page has almost no text ({} chars) - skipped (existing entries kept): {}", length, url);
+            return null;
+        }
+        return documents;
+    }
+
+    /**
+     * Source name of a page found in the site map: its title without the site name or emoji.
+     */
+    private static String pageName(List<Document> content, String url) {
+        Object title = content.get(0).getMetadata().get("title");
+        String name = title == null ? "" : title.toString();
+        name = name.replaceAll("\\s+[\u2013\u2014|-]\\s+" + SITE_TITLE_SUFFIX + "\\s*$", "");
+        name = name.codePoints()
+                .filter(c -> c < 0x10000 && Character.getType(c) != Character.OTHER_SYMBOL && c != 0xFE0F)
+                .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+                .toString().replaceAll("\\s+", " ").trim();
+        if (name.length() > 200) {
+            name = name.substring(0, 200).trim();
+        }
+        return name.isEmpty() || name.contains(":http") ? url : name;
+    }
+
+    private List<Document> chunksFor(List<Document> content, String fileName) {
+        List<Document> documents = content.stream()
+                .map(doc -> {
+                    Map<String, Object> metadata = new HashMap<>(doc.getMetadata());
+                    metadata.put("filename", fileName);
+                    return new Document(doc.getContent(), metadata);
+                })
+                .collect(Collectors.toList());
+        return splitAndLabel(documents);
     }
 
     private List<Document> splitAndLabel(List<Document> documents) {
@@ -664,8 +937,11 @@ public class UrlController {
      * previous version instead of leaving the source missing. A dry run only counts and logs.
      */
     private LoadResult replaceSource(String fileName, List<Document> chunks) {
+        return replaceSource(fileName, chunks, contentHash(chunks));
+    }
+
+    private LoadResult replaceSource(String fileName, List<Document> chunks, String hash) {
         List<DocumentEmbeddingOpenAI> existing = repository.findByFileName(fileName);
-        String hash = contentHash(chunks);
 
         if (!existing.isEmpty() && existing.stream().allMatch(e -> hash.equals(e.getContentHash()))) {
             LOG.info("Unchanged, not re-embedded: {}", fileName);
@@ -706,6 +982,35 @@ public class UrlController {
         countEmbedded(hashedChunks.size(), tokens);
         LOG.info("{} {} ({} chunks)", existing.isEmpty() ? "Added" : "Updated", fileName, hashedChunks.size());
         return result;
+    }
+
+    /**
+     * True if the source is stored and every row has this content hash.
+     */
+    private boolean isStoredWithHash(String fileName, String hash) {
+        List<DocumentEmbeddingOpenAI> existing = repository.findByFileName(fileName);
+        boolean stored = !existing.isEmpty() && existing.stream().allMatch(e -> hash.equals(e.getContentHash()));
+        if (stored) {
+            LOG.info("Unchanged file, not read again: {}", fileName);
+        }
+        return stored;
+    }
+
+    /**
+     * Content hash of a document file: SHA-256 of the embedding model, the processing version,
+     * whether OCR was available and the file bytes. Lets unchanged files be skipped before they
+     * are read (reading scanned PDFs with OCR takes minutes).
+     */
+    private String documentHash(byte[] file) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            digest.update((embeddingModelName + "|" + embeddingDimensions + "|document-v" + DOCUMENT_PROCESSING_VERSION
+                    + "|ocr=" + ocrAvailable + "\n").getBytes(StandardCharsets.UTF_8));
+            digest.update(file);
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 not available", e);
+        }
     }
 
     /**
