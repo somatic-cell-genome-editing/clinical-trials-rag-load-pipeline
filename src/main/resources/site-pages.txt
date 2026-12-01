@@ -1,53 +1,20 @@
-# Public SCGE pages embedded for the chatbot by clinical-trials-rag-load-pipeline.
+# SCGE Platform pages embedded for the chatbot by clinical-trials-rag-load-pipeline.
 # One page per line: URL | name shown as the source in chatbot answers.
-# Pages and posts in the WordPress site map (pipeline.sitemap-url) are found automatically and
-# named after their title, so new site pages need no change here. List a page here only to give
-# it a better name or to add a page that is not in the site map; exclude a site map page with
-# "! URL".
+# The public part of the platform is crawled from the home page and the pages listed here:
+# CTD section pages, IND pages, templates, forms and linked documents are found automatically
+# and named after their title (trial pages are loaded from the database, and the glossary from
+# the definitions table). List a page here to give it a better name or to start the crawl from
+# it; exclude a page with "! URL". WordPress pages (scge.mcw.edu outside /platform) are not
+# embedded.
 # {platform} is read from this server's SCGE Platform (stage.scge.mcw.edu on stage,
 # dev.scge.mcw.edu on dev) and linked on pipeline.public-base-url (production links on stage,
 # whose data is copied to production). Only public pages - nothing behind the login.
-# Pages removed from the site map or this list are removed from the embeddings on the next run.
+# Pages that disappear are removed from the embeddings on the next run.
 # Override the whole list with pipeline.pages-file=/path/to/file in application.properties.
 
-# SCGE Platform. The public part of the platform is also crawled from these pages: CTD section
-# pages, IND templates and forms are found automatically (trial pages are loaded from the
-# database, and the glossary from the definitions table).
 {platform}/home | SCGE Platform Home
 {platform}/data/ind/templates | SCGE IND Application Toolkit and Templates
 {platform}/data/ind/forms | IND Overview and FDA Forms
 {platform}/data/ind/resources | IND Resources by CTD Module
 {platform}/public/documents/regulatory | SCGE Regulatory Documents
 {platform}/privacy | SCGE Platform Privacy Policy
-
-# Patients, caregivers and clinicians
-https://scge.mcw.edu/patient-caregiver-guide/ | Patient and Caregiver Guide
-https://scge.mcw.edu/pcp-guide/ | Primary Care Physician Rare Disease Guide
-https://scge.mcw.edu/genetherapy/ | What is Gene Therapy?
-https://scge.mcw.edu/clinicaltrials/ | What are Clinical Trials?
-https://scge.mcw.edu/rare-diseases/ | Rare Diseases Studied in SCGE Phase 2
-https://scge.mcw.edu/patient-engagement/ | Patient Engagement in Research
-https://scge.mcw.edu/elsi/ | Ethical, Legal, and Social Implications of Gene Editing
-
-# SCGE program
-https://scge.mcw.edu/about-the-scge-phase-2/ | About SCGE Phase 2
-https://scge.mcw.edu/about-us/ | About the SCGE Consortium
-https://scge.mcw.edu/phase-2-tcdc/ | SCGE Translational Coordination and Dissemination Center
-https://scge.mcw.edu/phase-2-ind-enabling-studies/ | IND-Enabling Studies for Therapeutic Leads
-https://scge.mcw.edu/ind-enabling-studies-multiple-disease-platforms/ | IND-Enabling Studies for Multiple Disease Platforms
-https://scge.mcw.edu/phase-2-platform-clinical-trials/ | Platform Clinical Trials of Genome Editors
-https://scge.mcw.edu/phase-2-technology-and-assays/ | Technologies and Assays for Therapeutic Genome Editing
-
-# Publications and resources
-https://scge.mcw.edu/phase-2-publications/ | SCGE Phase 2 Publications
-https://scge.mcw.edu/publications-by-project/ | SCGE Publications by Project
-https://scge.mcw.edu/scge-resources/ | Genome Editing Researcher Resources
-https://scge.mcw.edu/meet-the-expert/ | Meet the Expert Webinar Series
-
-# Site map pages that are not embedded: test, outdated, duplicate and form pages
-! https://scge.mcw.edu/image-map-test/
-! https://scge.mcw.edu/about-the-scge-old/
-! https://scge.mcw.edu/asgct/ | duplicate of asgct-2023
-! https://scge.mcw.edu/publications-2/ | empty
-! https://scge.mcw.edu/contact/
-! https://scge.mcw.edu/newsletter-sign-up/

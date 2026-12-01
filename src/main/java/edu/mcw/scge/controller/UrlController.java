@@ -20,7 +20,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.tika.parser.ocr.TesseractOCRParser;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Element;
-import org.jsoup.parser.Parser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -80,8 +79,6 @@ public class UrlController {
     // Part of every document's content hash; change it when document reading or chunking changes
     // so that unchanged files are read and embedded again
     private static final String DOCUMENT_PROCESSING_VERSION = "1";
-    // Suffix WordPress adds to page titles
-    private static final String SITE_TITLE_SUFFIX = "Somatic Cell Gene Editing";
     // Glossary built from the platform's definitions table, shown in the Trial Browser's Glossary
     public static final String GLOSSARY_NAME = "SCGE Platform Glossary";
     // SCGE Platform paths that need no login (scge-platform-web SecurityConfiguration)
@@ -105,8 +102,6 @@ public class UrlController {
     // Host written into stored source links; stage data is copied to production, so stage links to production
     private final String publicBaseUrl;
     private final String documentsDir;
-    // WordPress site map; pages in it that are not in the page list are found automatically
-    private final String sitemapUrl;
     // Chat app's /document-list, listing the files in /assistant/docs
     private final String documentsListUrl;
     // Scanned PDFs are read with OCR when Tesseract is installed
@@ -138,7 +133,6 @@ public class UrlController {
                          @Value("${pipeline.documents-base-url:}") String documentsBaseUrl,
                          @Value("${pipeline.public-base-url:}") String publicBaseUrl,
                          @Value("${pipeline.documents-dir:}") String documentsDir,
-                         @Value("${pipeline.sitemap-url:https://scge.mcw.edu/wp-sitemap.xml}") String sitemapUrl,
                          @Value("${pipeline.documents-list-url:}") String documentsListUrl,
                          @Value("${pipeline.dry-run:false}") boolean dryRun,
                          @Value("${pipeline.embedding-price-per-million-tokens:0.13}") double embeddingPricePerMillionTokens){
@@ -157,15 +151,13 @@ public class UrlController {
         this.pagesFile = pagesFile;
         this.documentsFile = documentsFile;
         this.documentsDir = documentsDir;
-        this.sitemapUrl = sitemapUrl.trim();
         // The chat app serves /docs and /document-list from the same context
         this.documentsListUrl = !documentsListUrl.isBlank() ? documentsListUrl.trim()
                 : this.documentsBaseUrl.endsWith("/docs")
                         ? this.documentsBaseUrl.substring(0, this.documentsBaseUrl.length() - "/docs".length()) + "/document-list"
                         : "";
         this.ocrAvailable = tesseractInstalled();
-        LOG.info("Discovery: site map {}, documents list {}. OCR for scanned PDFs: {}",
-                this.sitemapUrl.isEmpty() ? "off" : this.sitemapUrl,
+        LOG.info("Discovery: documents list {}. OCR for scanned PDFs: {}",
                 this.documentsListUrl.isEmpty() ? "off" : this.documentsListUrl,
                 ocrAvailable ? "on (Tesseract)" : "off (Tesseract is not installed - scanned PDFs are skipped)");
         this.dryRun = dryRun;
@@ -348,10 +340,10 @@ public class UrlController {
 
     /**
      * Embed the public SCGE pages listed in site-pages.txt (or pipeline.pages-file) and the pages
-     * in the WordPress site map that are not listed or excluded. Pages are stored as "name:url" so
-     * the chatbot cites them by URL; pages found in the site map are named after their title.
+     * public SCGE Platform pages found by crawling the platform. Pages are stored as "name:url" so
+     * the chatbot cites them by URL; pages found by the crawl are named after their title.
      *
-     * @return the file names of the pages to keep, or null if the list or site map could not be
+     * @return the file names of the pages to keep, or null if the list or platform could not be
      * read (nothing is then removed)
      */
     public Set<String> loadSitePages() {
@@ -365,9 +357,6 @@ public class UrlController {
         List<Source> pages = new ArrayList<>(list.sources());
         boolean complete = true;
         complete = addDiscovered("SCGE Platform", () -> crawlPlatform().pages(), pages, list);
-        if (!sitemapUrl.isEmpty()) {
-            complete &= addDiscovered("site map", this::discoverSitemapPages, pages, list);
-        }
         LOG.info("Loading {} site pages", pages.size());
 
         List<String> storedFileNames = repository.findDistinctFileNames();
@@ -461,7 +450,7 @@ public class UrlController {
      * Crawl the public part of this server's SCGE Platform, starting from the home page and the
      * platform pages in the page list. Only paths that need no login are followed, and a page
      * that redirects to the login is skipped. Linked downloads (IND templates, forms, regulatory
-     * documents) are collected as documents.
+     * documents) and documents on other sites (FDA and ICH guidance) are collected as documents.
      */
     private synchronized PlatformContent crawlPlatform() throws IOException, InterruptedException {
         if (platformContent != null) {
@@ -498,6 +487,19 @@ public class UrlController {
             for (Element anchor : Jsoup.parse(response.body(), url).select("a[href]")) {
                 String href = anchor.absUrl("href").replaceAll("#.*$", "");
                 if (!href.startsWith(root + "/")) {
+                    // Documents on other sites (FDA and ICH guidance, forms) that the platform links to
+                    if (isOutsideDocument(href)) {
+                        String documentUrl = encodeUrl(href);
+                        String key = normalizeUrl(documentUrl);
+                        String text = anchor.text().replaceAll("\\s+", " ").trim();
+                        String name = text.isEmpty() || text.contains(":http") ? outsideDocumentName(documentUrl)
+                                : text.length() > 200 ? text.substring(0, 200).trim() : text;
+                        Source existing = documents.get(key);
+                        // A link with text names the document better than one without
+                        if (existing == null || (existing.name().equals(outsideDocumentName(documentUrl)) && !text.isEmpty())) {
+                            documents.put(key, new Source(documentUrl, name, documentUrl));
+                        }
+                    }
                     continue;
                 }
                 String path = href.substring(root.length());
@@ -521,6 +523,31 @@ public class UrlController {
         platformContent = new PlatformContent(pages, new ArrayList<>(documents.values()));
         LOG.info("SCGE Platform: {} public pages, {} documents", pages.size(), documents.size());
         return platformContent;
+    }
+
+    /**
+     * A link to a document file on another site: a PDF or Word file, or an FDA-style
+     * ".../download" link.
+     */
+    private static boolean isOutsideDocument(String url) {
+        try {
+            URI uri = URI.create(encodeUrl(url));
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+            String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase();
+            return (uri.getScheme() != null && uri.getScheme().startsWith("http")) && !host.endsWith("scge.mcw.edu")
+                    && (path.endsWith(".pdf") || path.endsWith(".docx") || path.endsWith(".doc") || path.endsWith("/download"));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Name of an outside document linked without text: its file name, or its URL.
+     */
+    private static String outsideDocumentName(String url) {
+        String path = URI.create(url).getPath();
+        String file = URLDecoder.decode(path.substring(path.lastIndexOf('/') + 1), StandardCharsets.UTF_8);
+        return file.contains(".") ? stripExtension(file) : url;
     }
 
     private static boolean startsWithAny(String path, List<String> prefixes) {
@@ -589,33 +616,6 @@ public class UrlController {
             LOG.error("Failed to load the glossary (existing entries kept)", e);
             return null;
         }
-    }
-
-    /**
-     * Pages and posts in the WordPress site map (categories and authors are lists of posts, not content).
-     */
-    private List<Source> discoverSitemapPages() throws IOException, InterruptedException {
-        List<Source> pages = new ArrayList<>();
-        Deque<String> sitemaps = new ArrayDeque<>(List.of(sitemapUrl));
-        Set<String> seen = new HashSet<>();
-        while (!sitemaps.isEmpty()) {
-            String sitemap = sitemaps.poll();
-            if (!seen.add(sitemap)) {
-                continue;
-            }
-            org.jsoup.nodes.Document xml = Jsoup.parse(fetchText(sitemap), sitemap, Parser.xmlParser());
-            for (Element loc : xml.select("sitemap > loc")) {
-                String child = loc.text().trim();
-                if (!child.contains("taxonom") && !child.contains("users")) {
-                    sitemaps.add(child);
-                }
-            }
-            for (Element loc : xml.select("url > loc")) {
-                String url = loc.text().trim();
-                pages.add(new Source(url, null, url));
-            }
-        }
-        return pages;
     }
 
     /**
@@ -813,6 +813,12 @@ public class UrlController {
                 if (response.statusCode() != 200 || response.body().length == 0) {
                     listed.add(fileName);   // keep what is stored until the file is back
                     failed.add(document.name() + " (HTTP " + response.statusCode() + ")");
+                    continue;
+                }
+                // A document link that now returns a web page (moved or removed file)
+                if (response.headers().firstValue("Content-Type").orElse("").toLowerCase().startsWith("text/html")) {
+                    listed.add(fileName);
+                    failed.add(document.name() + " (web page, not a document)");
                     continue;
                 }
 
@@ -1033,13 +1039,12 @@ public class UrlController {
     }
 
     /**
-     * Source name of a page found in the site map: its title without the site name or emoji.
+     * Source name of a page found by the crawl: its title without the site name or emoji.
      */
     private static String pageName(List<Document> content, String url) {
         Object title = content.get(0).getMetadata().get("title");
         String name = title == null ? "" : title.toString();
-        name = name.replaceAll("\\s+[\u2013\u2014|-]\\s+" + SITE_TITLE_SUFFIX + "\\s*$", "")
-                .replaceFirst("^\\s*SCGE Platform\\s*[\u2013\u2014|-]\\s*", "");
+        name = name.replaceFirst("^\\s*SCGE Platform\\s*[\u2013\u2014|-]\\s*", "");
         if (name.isBlank() || name.trim().equals("SCGE Platform")) {
             // Platform pages without their own title: use the page heading (first line of text)
             name = content.get(0).getContent().trim().lines().findFirst().orElse("").replaceAll(":\\s*$", "");

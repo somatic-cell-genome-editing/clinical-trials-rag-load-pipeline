@@ -18,9 +18,7 @@ text-embedding-3-large price).
   IND templates, forms and regulatory documents. Only paths that need no login are followed
   (`/home`, `/privacy`, `/data/**`, `/public/**`, `/forms_public/**`); trial search and trial
   report pages are skipped because trials are loaded from the database.
-- Public pages: `site-pages.txt` plus every page and post in the WordPress site map
-  (`pipeline.sitemap-url`, default https://scge.mcw.edu/wp-sitemap.xml, read on every run).
-  Exclude a page with a `! URL` line in `site-pages.txt`.
+- WordPress pages (scge.mcw.edu outside /platform) are not embedded.
 - Public documents: `site-documents.txt` plus the documents linked from the public regulatory
   documents page and the files in `/assistant/docs` (listed by the chat app's `/document-list`).
 - Scanned PDFs are read with OCR when Tesseract is installed (`dnf install tesseract` on Rocky
