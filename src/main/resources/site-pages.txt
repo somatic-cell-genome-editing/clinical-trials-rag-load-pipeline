@@ -1,0 +1,20 @@
+# SCGE Platform pages embedded for the chatbot by clinical-trials-rag-load-pipeline.
+# One page per line: URL | name shown as the source in chatbot answers.
+# The public part of the platform is crawled from the home page and the pages listed here:
+# CTD section pages, IND pages, templates, forms and linked documents are found automatically
+# and named after their title (trial pages are loaded from the database, and the glossary from
+# the definitions table). List a page here to give it a better name or to start the crawl from
+# it; exclude a page with "! URL". WordPress pages (scge.mcw.edu outside /platform) are not
+# embedded.
+# {platform} is read from this server's SCGE Platform (stage.scge.mcw.edu on stage,
+# dev.scge.mcw.edu on dev) and linked on pipeline.public-base-url (production links on stage,
+# whose data is copied to production). Only public pages - nothing behind the login.
+# Pages that disappear are removed from the embeddings on the next run.
+# Override the whole list with pipeline.pages-file=/path/to/file in application.properties.
+
+{platform}/home | SCGE Platform Home
+{platform}/data/ind/templates | SCGE IND Application Toolkit and Templates
+{platform}/data/ind/forms | IND Overview and FDA Forms
+{platform}/data/ind/resources | IND Resources by CTD Module
+{platform}/public/documents/regulatory | SCGE Regulatory Documents
+{platform}/privacy | SCGE Platform Privacy Policy

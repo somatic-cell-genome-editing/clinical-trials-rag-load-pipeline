@@ -9,6 +9,9 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
+import java.util.Arrays;
+import java.util.Set;
+
 @SpringBootApplication
 public class ClinicalTrialsUpdatePipeline implements CommandLineRunner {
     private static final Logger LOG = LoggerFactory.getLogger(ClinicalTrialsUpdatePipeline.class);
@@ -26,11 +29,23 @@ public class ClinicalTrialsUpdatePipeline implements CommandLineRunner {
     @Override
     public void run(String... args) throws Exception {
         try {
-            LOG.info("Starting clinical trials update process...");
+            // ./run.sh --dry-run (or pipeline.dry-run=true) reports what would change without
+            // calling OpenAI or changing the database
+            if (Arrays.asList(args).contains("--dry-run")) {
+                urlController.setDryRun(true);
+            }
+            LOG.info("Starting clinical trials update process...{}",
+                    urlController.isDryRun() ? " (DRY RUN - no OpenAI calls, no database changes)" : "");
             long startTime = System.currentTimeMillis();
 
-            // Run the clinical trials loading process
+            // Clinical trials, then public SCGE pages and documents; each part logs its own failures
             urlController.loadClinicalTrials();
+            urlController.loadGlossary();
+            Set<String> pages = urlController.loadSitePages();
+            Set<String> documents = urlController.loadWebDocuments();
+            urlController.removeUnlistedWebSources(pages, documents);
+            urlController.loadDocuments();
+            urlController.logTotals();
 
             long endTime = System.currentTimeMillis();
             long elapsedSeconds = (endTime - startTime) / 1000;
